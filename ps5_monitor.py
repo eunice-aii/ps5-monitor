@@ -24,7 +24,7 @@ from datetime import datetime
 # ====================== 設定區 ======================
 MAX_PRICE = int(os.environ.get("MAX_PRICE", "22000"))            # 價格上限（含）
 CHECK_INTERVAL = 60          # 幾秒查一次（建議 >= 60，別太頻繁）
-KEYWORDS = ["PS5 光碟版", "PS5 主機 光碟", "PlayStation 5 光碟版"]
+KEYWORDS = ["PS5 光碟版", "PS5 數位版", "PS5 Slim 主機", "PlayStation 5 主機"]
 INCLUDE_BUNDLES = True       # True = 主機+遊戲同捆組也算；False = 只要單機
 
 # --- 通知（不用的留空字串）---
@@ -42,7 +42,7 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 # 名稱一定要像「主機」
 MUST_ANY = ["主機", "CFI-2", "Slim"]
 # 排除：數位版、Pro、周邊配件、二手
-EXCLUDE = ["數位", "Digital", "Pro", "PRO", "光碟機", "保護", "收納", "包", "貼",
+EXCLUDE = ["Pro", "PRO", "保護", "收納", "包", "貼",
            "充電", "手把", "控制器 單", "支架", "直立架", "散熱", "硬碟", "SSD",
            "二手", "福利品", "Portal", "VR2", "耳機", "外殼", "面板", "防塵"]
 BUNDLE_HINT = ["+", "＋", "同捆", "組", "《", "{"]
@@ -110,7 +110,9 @@ def pchome_buyable(ids):
 def is_target(name):
     if not any(k in name for k in MUST_ANY):
         return False
-    if "光碟" not in name and not re.search(r"CFI-2\d{3}A", name):
+    if not ("光碟" in name or "數位" in name or re.search(r"CFI-2\d{3}[AB]", name)):
+        return False
+    if "光碟機" in name and "主機" not in name:   # 單賣的外接光碟機
         return False
     if any(k in name for k in EXCLUDE):
         return False
@@ -283,7 +285,7 @@ def run_once(state):
         # 新上架/補貨 → 通知；價格比上次通知時更低 → 再通知
         if prev is None or h["price"] < prev:
             tag = "補貨/新上架" if prev is None else f"降價（{prev}→{h['price']}）"
-            notify(f"PS5 光碟版可購買！${h['price']:,}",
+            notify(f"PS5 可購買！${h['price']:,}",
                    f"[{h['store']}] {tag}\n{h['name']}", h["url"])
         state[key] = h["price"]
     # 已售完/下架的移出，下次補貨才會再通知
@@ -303,7 +305,7 @@ def main():
     if "--duration" in sys.argv:
         duration = int(sys.argv[sys.argv.index("--duration") + 1])
     start = time.time()
-    log(f"開始監控：PS5 光碟版、≤ NT${MAX_PRICE:,}、每 {CHECK_INTERVAL} 秒")
+    log(f"開始監控：PS5 光碟版/數位版、≤ NT${MAX_PRICE:,}、每 {CHECK_INTERVAL} 秒")
     while True:
         try:
             run_once(state)
