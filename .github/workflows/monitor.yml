@@ -6,7 +6,7 @@ on:
   workflow_dispatch:           # 手動執行／接力用
 
 concurrency:
-  group: ps5-monitor
+  group: ps5-monitor-v2
   cancel-in-progress: false
 
 permissions:
