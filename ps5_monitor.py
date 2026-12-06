@@ -22,7 +22,8 @@ import urllib.request
 from datetime import datetime
 
 # ====================== 設定區 ======================
-MAX_PRICE = int(os.environ.get("MAX_PRICE", "22000"))            # 價格上限（含）
+MAX_PRICE = int(os.environ.get("MAX_PRICE", "22000"))
+MIN_PRICE = 12000            # 低於這個價格一定是配件，不是主機            # 價格上限（含）
 CHECK_INTERVAL = 60          # 幾秒查一次（建議 >= 60，別太頻繁）
 KEYWORDS = ["PS5 光碟版", "PS5 數位版", "PS5 Slim 主機", "PlayStation 5 主機"]
 INCLUDE_BUNDLES = True       # True = 主機+遊戲同捆組也算；False = 只要單機
@@ -43,7 +44,7 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 MUST_ANY = ["主機", "CFI-2", "Slim"]
 # 排除：數位版、Pro、周邊配件、二手
 EXCLUDE = ["Pro", "PRO", "保護", "收納", "包", "貼",
-           "充電", "手把", "控制器 單", "支架", "直立架", "散熱", "硬碟", "SSD",
+           "充電", "手把", "控制器 單", "支架", "直立架", "專用", "適用", "散熱", "硬碟", "SSD",
            "二手", "福利品", "Portal", "VR2", "耳機", "外殼", "面板", "防塵"]
 BUNDLE_HINT = ["+", "＋", "同捆", "組", "《", "{"]
 
@@ -112,7 +113,7 @@ def is_target(name):
         return False
     if not ("光碟" in name or "數位" in name or re.search(r"CFI-2\d{3}[AB]", name)):
         return False
-    if "光碟機" in name and "主機" not in name:   # 單賣的外接光碟機
+    if "光碟機" in name and ("專用" in name or "主機" not in name):   # 單賣的外接光碟機
         return False
     if any(k in name for k in EXCLUDE):
         return False
@@ -139,7 +140,7 @@ def check_pchome():
     for pid, p in candidates.items():
         ok, live_price = status.get(pid, (None, None))
         price = int(live_price or p.get("price") or 0)
-        if ok and 0 < price <= MAX_PRICE:
+        if ok and MIN_PRICE <= price <= MAX_PRICE:
             hits.append({
                 "store": "PChome",
                 "id": pid,
@@ -180,7 +181,7 @@ def check_yahoo():
     for pid, h in seen.items():
         price = int(float(h.get("ec_price") or 0))
         in_stock = h.get("ec_has_stock") == "1" and int(h.get("ec_stockcount") or 0) > 0
-        if in_stock and 0 < price <= MAX_PRICE:
+        if in_stock and MIN_PRICE <= price <= MAX_PRICE:
             hits.append({"store": "Yahoo", "id": pid, "name": h.get("ec_title", ""), "price": price,
                          "url": h.get("ec_item_url") or f"https://tw.buy.yahoo.com/gdsale/gdsale.asp?gdid={pid}"})
     log(f"Yahoo：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
@@ -209,7 +210,7 @@ def check_acer():
             seen[link.group(2)] = {"name": n, "url": link.group(1), "price": int(price.group(1).replace(",", ""))}
     hits = []
     for pid, p in seen.items():
-        if not (0 < p["price"] <= MAX_PRICE):
+        if not (MIN_PRICE <= p["price"] <= MAX_PRICE):
             continue
         try:
             d = _get_text(p["url"])
