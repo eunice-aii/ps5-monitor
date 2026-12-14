@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """
-PS5 光碟版/數位版主機 監控程式（PChome 24h、Yahoo購物中心、momo、宏碁遊戲）
+PS5 光碟版/數位版主機 監控程式
+（PChome 24h、Yahoo購物中心、momo、誠品線上、東森購物、家樂福、Costco、巴哈商城、宏碁遊戲）
 - 每隔 N 秒查一次，找到「光碟版主機、價格 <= 上限、目前可購買」就推播通知
 - 只用 Python 標準函式庫，不用裝任何套件
 - 通知管道：ntfy（手機 App 最簡單）、Telegram、Discord，填哪個就用哪個
@@ -16,6 +17,7 @@ import os
 import re
 import sys
 import time
+import http.cookiejar
 from html import unescape as html_unescape
 import urllib.parse
 import urllib.request
@@ -39,6 +41,10 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ps5_state
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
+MOBILE_UA = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
+                           "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"}
+# 新加的通路用比較少的關鍵字，減少每輪的連線數
+STORE_KEYWORDS = ["PS5 主機", "PlayStation 5 主機"]
 
 # 名稱一定要像「主機」
 MUST_ANY = ["主機", "CFI-2", "Slim"]
@@ -47,7 +53,7 @@ MUST_ANY = ["主機", "CFI-2", "Slim"]
 EXCLUDE = ["Pro", "PRO", "保護貼", "保護套", "保護殼", "收納", "包膜", "貼紙", "貼膜",
            "充電座", "充電器", "控制器 單", "支架", "直立架", "適用", "散熱", "外接", "擴充",
            "二手", "福利品", "Portal", "VR2", "外殼", "面板", "防塵"]
-# 連續幾輪抓不到某家（出錯或一筆都對不到）就推播提醒，恢復時再推播一次
+# 連續幾輪抓不到某家（出錯或搜尋結果一筆都沒有）就推播提醒，恢復時再推播一次
 HEALTH_ALERT_ROUNDS = 30
 BUNDLE_HINT = ["+", "＋", "同捆", "組", "《", "{"]
 
@@ -133,9 +139,12 @@ def is_target(name):
 
 def check_pchome():
     seen = {}
+    total = 0
     for kw in KEYWORDS:
         try:
-            for p in pchome_search(kw):
+            prods = pchome_search(kw)
+            total += len(prods)
+            for p in prods:
                 if p.get("Id") and is_target(p.get("name", "")):
                     seen[p["Id"]] = p
         except Exception as e:
@@ -160,7 +169,7 @@ def check_pchome():
                 "url": f"https://24h.pchome.com.tw/prod/{pid}",
             })
     log(f"PChome：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
-    return hits, len(seen)
+    return hits, total
 
 
 # ---------------- Yahoo購物中心 ----------------
@@ -179,9 +188,12 @@ def yahoo_search(keyword):
 
 def check_yahoo():
     seen = {}
+    total = 0
     for kw in KEYWORDS:
         try:
-            for h in yahoo_search(kw):
+            res = yahoo_search(kw)
+            total += len(res)
+            for h in res:
                 name = h.get("ec_title", "")
                 if h.get("ec_productid") and is_target(name):
                     seen[h["ec_productid"]] = h
@@ -198,57 +210,160 @@ def check_yahoo():
             hits.append({"store": "Yahoo", "id": pid, "name": h.get("ec_title", ""), "price": price,
                          "url": h.get("ec_item_url") or f"https://tw.buy.yahoo.com/gdsale/gdsale.asp?gdid={pid}"})
     log(f"Yahoo：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
-    return hits, len(seen)
+    return hits, total
+
+
+# ---------------- 共用：新通路的小工具 ----------------
+def _fetch(url, headers=None, data=None, timeout=25):
+    """帶 cookie 的 GET/POST，回傳 (最後網址, 文字)。"""
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+    req = urllib.request.Request(url, headers={**UA, "Accept-Language": "zh-TW,zh;q=0.9", **(headers or {})},
+                                 data=data, method="POST" if data else "GET")
+    with opener.open(req, timeout=timeout) as r:
+        return r.geturl(), r.read().decode("utf-8", errors="replace")
+
+
+def _num(x):
+    m = re.search(r"\d[\d,]*", str(x or ""))
+    return int(m.group(0).replace(",", "")) if m else 0
+
+
+def _run_store(store, search_fn, log_name=None):
+    """search_fn(關鍵字) → (搜尋到的商品總數, [{"id","name","price","ok","url"}...])。
+    回傳 (hits, 搜尋到的商品總數)；總數 0 代表這家可能壞了（健康提醒用）。"""
+    seen, total = {}, 0
+    for kw in STORE_KEYWORDS:
+        try:
+            n, items = search_fn(kw)
+            total += n
+            for it in items:
+                if it.get("id") and is_target(it.get("name", "")):
+                    seen[it["id"]] = it
+        except Exception as e:
+            log(f"{log_name or store} 搜尋「{kw}」失敗：{e}")
+        time.sleep(1)
+    hits = [{"store": store, "id": i, "name": it["name"], "price": it["price"], "url": it["url"]}
+            for i, it in seen.items() if it["ok"] and MIN_PRICE <= it["price"] <= MAX_PRICE]
+    log(f"{log_name or store}：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
+    return hits, total
 
 
 # ---------------- momo購物網 ----------------
-# ⚠ momo 的搜尋 API 欄位是依公開資料寫的，第一次請用 probe workflow 跑 --once 看紀錄確認
+# momo 的搜尋 API 會擋 GitHub 的連線，改讀手機版搜尋頁裡的商品資料（schema.org）
 def momo_search(keyword):
-    body = {"host": "momoshop", "flag": "searchEngine",
-            "data": {"searchValue": keyword, "curPage": "1", "maxPage": "1", "searchType": "1",
-                     "cateLevel": "-1", "cateCode": "-1", "priceS": "0", "priceE": "9999999"}}
-    req = urllib.request.Request("https://apisearch.momoshop.com.tw/momoSearchCloud/moec/textSearch",
-                                 data=json.dumps(body).encode(),
-                                 headers={**UA, "Content-Type": "application/json",
-                                          "Origin": "https://www.momoshop.com.tw",
-                                          "Referer": "https://www.momoshop.com.tw/"},
-                                 method="POST")
-    with urllib.request.urlopen(req, timeout=20) as r:
-        data = json.loads(r.read().decode("utf-8", errors="replace"))
-    goods = ((data.get("rtnSearchData") or {}).get("goodsInfoList")) or []
-    if not isinstance(goods, list):
-        raise ValueError("momo 回傳格式不符")
-    return goods
-
-
-def _momo_price(g):
-    raw = str(g.get("goodsPrice") or g.get("SALE_PRICE") or "")
-    nums = re.findall(r"\d[\d,]*", raw)
-    return int(nums[0].replace(",", "")) if nums else 0
+    _, page = _fetch("https://m.momoshop.com.tw/search.momo?searchKeyword=" + urllib.parse.quote(keyword),
+                     headers=MOBILE_UA)
+    items = []
+    for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S):
+        try:
+            d = json.loads(m.group(1))
+        except Exception:
+            continue
+        for block in (d if isinstance(d, list) else d.get("@graph", [d])):
+            if not (isinstance(block, dict) and block.get("@type") == "ItemList"):
+                continue
+            for x in block.get("itemListElement") or []:
+                code = re.search(r"i_code=(\d+)", str(x.get("url") or ""))
+                offer = x.get("offers") or {}
+                if not code:
+                    continue
+                items.append({"id": code.group(1), "name": html_unescape(str(x.get("name") or "")),
+                              "price": _num(offer.get("price")),
+                              "ok": str(offer.get("availability", "")).endswith("InStock"),
+                              "url": f"https://www.momoshop.com.tw/goods/GoodsDetail.jsp?i_code={code.group(1)}"})
+    return len(items), items
 
 
 def check_momo():
-    seen = {}
-    for kw in KEYWORDS:
-        try:
-            for g in momo_search(kw):
-                code = str(g.get("goodsCode") or "")
-                name = html_unescape(str(g.get("goodsName") or ""))
-                if code and is_target(name):
-                    seen[code] = g
-        except Exception as e:
-            log(f"momo 搜尋「{kw}」失敗：{e}")
-        time.sleep(1)
-    hits = []
-    for code, g in seen.items():
-        price = _momo_price(g)
-        sold_out = str(g.get("goodsStock") or g.get("isSoldOut") or "").lower() in ("0", "y", "true", "soldout")
-        if not sold_out and MIN_PRICE <= price <= MAX_PRICE:
-            hits.append({"store": "momo", "id": code, "name": html_unescape(str(g.get("goodsName"))),
-                         "price": price,
-                         "url": f"https://www.momoshop.com.tw/goods/GoodsDetail.jsp?i_code={code}"})
-    log(f"momo：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
-    return hits, len(seen)
+    return _run_store("momo", momo_search)
+
+
+# ---------------- 誠品線上 ----------------
+def eslite_search(keyword):
+    _, t = _fetch("https://athena.eslite.com/api/v2/search?q=" + urllib.parse.quote(keyword) + "&size=40&start=0",
+                  headers={"Accept": "application/json"})
+    hit = ((json.loads(t).get("hits") or {}).get("hit")) or []
+    items = []
+    for h in hit:
+        f = h.get("fields") or {}
+        items.append({"id": str(h.get("id") or f.get("eslite_sn") or ""), "name": str(f.get("name") or ""),
+                      "price": _num(f.get("final_price")),
+                      "ok": f.get("status") == "add_to_shopping_cart" and _num(f.get("stock")) > 0,
+                      "url": f.get("url") or "https://www.eslite.com/"})
+    return len(hit), items
+
+
+def check_eslite():
+    return _run_store("誠品", eslite_search)
+
+
+# ---------------- 東森購物 ----------------
+def etmall_search(keyword):
+    _, t = _fetch("https://www.etmall.com.tw/Search/Get?keyword=" + urllib.parse.quote(keyword),
+                  headers={"Accept": "application/json"})
+    prods = ((json.loads(t).get("SearchProductResult") or {}).get("products")) or []
+    items = [{"id": str(p.get("id")), "name": str(p.get("title") or ""), "price": _num(p.get("finalPrice")),
+              "ok": bool(p.get("online") and p.get("haveStocks") and p.get("purchasable")),
+              "url": "https://www.etmall.com.tw" + str(p.get("pageLink") or "")} for p in prods]
+    return len(prods), items
+
+
+def check_etmall():
+    return _run_store("東森", etmall_search)
+
+
+# ---------------- 家樂福（線上購物已改名萬家福）----------------
+def carrefour_search(keyword):
+    final, page = _fetch("https://online.carrefour.com.tw/zh/search/?q=" + urllib.parse.quote(keyword) + "&sz=48")
+    origin = re.match(r"https?://[^/]+", final).group(0)
+    tiles = re.findall(r'<a class="gtm-product-alink"[^>]*?href="([^"]+)"[^>]*?data-pid="([^"]+)"[^>]*?'
+                       r'data-price="([^"]+)"[^>]*?data-name="([^"]*)"[^>]*?data-ifavailable="([^"]*)"', page)
+    items = [{"id": pid, "name": html_unescape(name), "price": int(float(price or 0)), "ok": avail == "true",
+              "url": origin + href} for href, pid, price, name, avail in tiles]
+    return len(tiles), items
+
+
+def check_carrefour():
+    return _run_store("家樂福", carrefour_search)
+
+
+# ---------------- Costco ----------------
+def costco_search(keyword):
+    _, t = _fetch("https://www.costco.com.tw/rest/v2/taiwan/products/search?query=" + urllib.parse.quote(keyword)
+                  + "&fields=FULL&pageSize=50&lang=zh_TW&curr=TWD", headers={"Accept": "application/json"})
+    prods = json.loads(t).get("products") or []
+    items = []
+    for p in prods:
+        stock = str(((p.get("stock") or {}).get("stockLevelStatus")) or "").lower()
+        ok = stock in ("instock", "lowstock") if stock else bool(p.get("purchasable"))
+        items.append({"id": str(p.get("code")), "name": html_unescape(str(p.get("name") or "")),
+                      "price": int(float(((p.get("price") or {}).get("value")) or 0)), "ok": ok,
+                      "url": "https://www.costco.com.tw" + str(p.get("url") or "")})
+    return len(prods), items
+
+
+def check_costco():
+    return _run_store("Costco", costco_search)
+
+
+# ---------------- 巴哈商城 ----------------
+def baha_search(keyword):
+    _, page = _fetch("https://buy.gamer.com.tw/search.php?kw=" + urllib.parse.quote(keyword))
+    cards = re.split(r'<div class="products-card">', page)[1:]
+    items = []
+    for c in cards:
+        sn = re.search(r'atmItem\.php\?sn=(\d+)', c)
+        name = re.search(r'class="products-name" title="([^"]*)"', c)
+        price = re.search(r'class="products-price">\s*NT\$([\d,]+)', c)
+        if sn and name and price:
+            items.append({"id": sn.group(1), "name": html_unescape(name.group(1)), "price": _num(price.group(1)),
+                          "ok": "btn-no-item" not in c,
+                          "url": f"https://buy.gamer.com.tw/atmItem.php?sn={sn.group(1)}"})
+    return len(cards), items
+
+
+def check_baha():
+    return _run_store("巴哈商城", baha_search)
 
 
 # ---------------- 宏碁遊戲（PlayStation 台灣總代理）----------------
@@ -286,7 +401,7 @@ def check_acer():
             hits.append({"store": "宏碁遊戲", "id": pid, "name": p["name"], "price": p["price"], "url": p["url"]})
         time.sleep(1)
     log(f"宏碁遊戲：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
-    return hits, len(seen)
+    return hits, len(cards)
 
 
 # ---------------- 通知 ----------------
@@ -334,7 +449,9 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-CHECKERS = {"PChome": "check_pchome", "Yahoo": "check_yahoo", "momo": "check_momo", "宏碁遊戲": "check_acer"}
+CHECKERS = {"PChome": "check_pchome", "Yahoo": "check_yahoo", "momo": "check_momo", "誠品": "check_eslite",
+            "東森": "check_etmall", "家樂福": "check_carrefour", "Costco": "check_costco",
+            "巴哈商城": "check_baha", "宏碁遊戲": "check_acer"}
 health = {}   # 店名 -> 連續失敗輪數（只存在記憶體，每輪 Actions 重新計算）
 
 
@@ -343,7 +460,7 @@ def track_health(store, ok):
     n = 0 if ok else health.get(store, 0) + 1
     if not ok and n == HEALTH_ALERT_ROUNDS:
         notify(f"⚠ PS5 監控：{store} 抓不到了",
-               f"已連續 {n} 輪讀不到 {store} 的 PS5 商品，可能網站改版或擋連線，這段時間它的補貨不會通知你。")
+               f"已連續 {n} 輪讀不到 {store} 的搜尋結果，可能網站改版或擋連線，這段時間它的補貨不會通知你。")
     if ok and health.get(store, 0) >= HEALTH_ALERT_ROUNDS:
         notify(f"PS5 監控：{store} 恢復了", f"{store} 又讀得到了，繼續監控中。")
     health[store] = n
@@ -356,7 +473,7 @@ def run_once(state):
         try:
             h, seen_count = globals()[fn]()
             hits += h
-            ok = seen_count > 0          # 一筆都對不到，多半是網站格式改了或被擋
+            ok = seen_count > 0          # 搜尋結果一筆都沒有，多半是網站格式改了或被擋
         except Exception as e:
             log(f"{fn} 錯誤：{e}")
             ok = False
