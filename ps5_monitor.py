@@ -79,13 +79,19 @@ def http_post(url, data: dict, as_json=False, timeout=15):
 
 # ---------------- PChome ----------------
 def pchome_search(keyword, pages=2):
+    # 2026-12-14 起 PChome 停用 v3.3，改用 v4.3（欄位改成大寫開頭：Prods、Name、Price、TotalPage）
     prods = []
     for p in range(1, pages + 1):
         q = urllib.parse.quote(keyword)
-        url = f"https://ecshweb.pchome.com.tw/search/v3.3/all/results?q={q}&page={p}&sort=sale/dc"
+        url = f"https://ecshweb.pchome.com.tw/search/v4.3/all/results?q={q}&page={p}&pageCount=40"
         data = http_get_json(url)
-        prods += data.get("prods") or []
-        if p >= (data.get("totalPage") or 1):
+        if not isinstance(data, dict):
+            raise ValueError("PChome 回傳格式不符（搜尋 API 可能又改了）")
+        for x in data.get("Prods") or data.get("prods") or []:
+            prods.append({"Id": x.get("Id"),
+                          "name": x.get("Name") or x.get("name") or "",
+                          "price": x.get("Price") or x.get("price") or 0})
+        if p >= (data.get("TotalPage") or data.get("totalPage") or 1):
             break
         time.sleep(1)
     return prods
@@ -138,6 +144,8 @@ def check_pchome():
 
     candidates = {pid: p for pid, p in seen.items() if int(p.get("price") or 0) <= MAX_PRICE + 3000}
     status = pchome_buyable(list(candidates))
+    if candidates:
+        log(f"PChome：價格範圍內 {len(candidates)} 筆，查到庫存狀態 {len(status)} 筆")
 
     hits = []
     for pid, p in candidates.items():
