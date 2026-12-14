@@ -1,72 +1,92 @@
-# 測試分支用：逐家試各通路從 GitHub Actions 讀不讀得到（不會合併到 main）
+# 測試分支用：看各通路資料結構（不會合併到 main）
 import urllib.request, urllib.parse, json, re, gzip, http.cookiejar
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
       "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
       "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7"}
-MUA = {**UA, "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"}
-k = urllib.parse.quote("PS5")
-k2 = urllib.parse.quote("PS5 主機")
-T = [
- ("momo-m", f"https://m.momoshop.com.tw/search.momo?searchKeyword={k}", MUA, None),
- ("momo-www", f"https://www.momoshop.com.tw/search/searchShop.jsp?keyword={k}", UA, None),
- ("momo-api", "https://apisearch.momoshop.com.tw/momoSearchCloud/moec/textSearch", UA,
-   {"host": "momoshop", "flag": "searchEngine", "data": {"searchValue": "PS5", "curPage": "1", "maxPage": "1", "searchType": "1", "cateLevel": "-1", "cateCode": "-1", "priceS": "0", "priceE": "9999999"}}),
- ("shopee", f"https://shopee.tw/api/v4/search/search_items?by=relevancy&keyword={k}&limit=30&newest=0&order=desc&page_type=search&scenario=PAGE_GLOBAL_SEARCH&version=2", UA, None),
- ("books", f"https://search.books.com.tw/search/query/key/{k2}/cat/all", UA, None),
- ("tkec", f"https://www.tkec.com.tw/search?q={k}", UA, None),
- ("tkec2", f"https://www.tkec.com.tw/Search?keyword={k}", UA, None),
- ("elifemall", f"https://www.elifemall.com.tw/search?keyword={k}", UA, None),
- ("etmall", f"https://www.etmall.com.tw/Search?keyword={k}", UA, None),
- ("friday", f"https://shopping.friday.tw/ec2/search?keyword={k}", UA, None),
- ("carrefour", f"https://online.carrefour.com.tw/zh/search/?q={k}", UA, None),
- ("costco-api", f"https://www.costco.com.tw/rest/v2/taiwan/products/search?query={k}&fields=FULL&pageSize=50&lang=zh_TW&curr=TWD", {**UA, "Accept": "application/json"}, None),
- ("costco", f"https://www.costco.com.tw/search?text={k}", UA, None),
- ("sony", f"https://store.sony.com.tw/search?q={k}", UA, None),
- ("eslite", f"https://www.eslite.com/search?query={k}", UA, None),
- ("eslite-api", f"https://athena.eslite.com/api/v2/search?q={k}&size=40&start=0", {**UA, "Accept": "application/json"}, None),
- ("yahoo-mall", f"https://tw.mall.yahoo.com/search/product?p={k2}", UA, None),
- ("coupang", f"https://www.tw.coupang.com/search?q={k2}", UA, None),
- ("rakuten", f"https://www.rakuten.com.tw/search/{k2}/", UA, None),
- ("buy123", f"https://www.buy123.com.tw/search?q={k}", UA, None),
- ("gamania-bh", f"https://buy.gamer.com.tw/search.php?kw={k}", UA, None),
- ("senao", f"https://online.senao.com.tw/Search/Result?keyword={k}", UA, None),
- ("biggo", f"https://biggo.com.tw/s/{k2}/", UA, None),
-]
-cj = http.cookiejar.CookieJar()
-op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
-def fetch(u, h, body):
-    data = json.dumps(body).encode() if body else None
-    hh = dict(h)
-    if body: hh["Content-Type"] = "application/json"
-    r = op.open(urllib.request.Request(u, data=data, headers=hh, method="POST" if body else "GET"), timeout=25)
+op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+def get(u, h=UA):
+    r = op.open(urllib.request.Request(u, headers=h), timeout=25)
     raw = r.read()
     if r.headers.get("Content-Encoding") == "gzip": raw = gzip.decompress(raw)
-    return r.status, r.headers.get("Content-Type"), r.geturl(), raw.decode("utf-8", "replace")
-for name, u, h, body in T:
-    print("=" * 10, name, u)
-    try:
-        st, ct, final, t = fetch(u, h, body)
-        flat = re.sub(r"\s+", " ", t)
-        n = len(re.findall(r"PS5|PlayStation", flat, re.I))
-        print(f"RES {name} STATUS {st} CT {ct} LEN {len(t)} PS5 {n} FINAL {final}")
-        if t.lstrip()[:1] in "[{":
-            try:
-                d = json.loads(t); print(f"JSON {name}", list(d)[:20] if isinstance(d, dict) else f"list{len(d)}")
-            except Exception: pass
-        title = re.search(r"<title>(.*?)</title>", flat)
-        print(f"TITLE {name}", title.group(1)[:120] if title else "")
-        shown = 0
-        for m in re.finditer(r"(PS5|PlayStation\s*5)", flat):
-            seg = re.sub(r"<[^>]+>", " ", flat[max(0, m.start() - 120): m.start() + 220])
-            seg = re.sub(r"\s+", " ", seg)
-            if re.search(r"主機|光碟|數位|Slim", seg):
-                print(f"SNIP {name} ::", seg[:300]); shown += 1
-            if shown >= 4: break
-        if n == 0:
-            print(f"HEAD {name}", flat[:400])
-    except Exception as e:
-        b = ""
-        if hasattr(e, "read"):
-            try: b = re.sub(r"\s+", " ", e.read().decode("utf-8", "replace"))[:200]
-            except Exception: pass
-        print(f"RES {name} ERR {e} {b}")
+    return r.geturl(), raw.decode("utf-8", "replace")
+def flat(t): return re.sub(r"\s+", " ", t)
+def sec(name, f):
+    print("=" * 12, name)
+    try: f()
+    except Exception as e: print(f"ERR {name}", e)
+q = urllib.parse.quote
+def momo():
+    u, t = get("https://www.momoshop.com.tw/search/" + q("PS5 主機") + "?viewport=mobile")
+    print("FINAL", u)
+    for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', t, re.S):
+        try: d = json.loads(m.group(1))
+        except Exception as e: print("LDERR", e); continue
+        items = d if isinstance(d, list) else d.get("@graph", [d])
+        for it in items:
+            if isinstance(it, dict) and it.get("@type") == "ItemList":
+                el = it.get("itemListElement", [])
+                print("ITEMLIST", len(el))
+                for x in el[:3]: print("ITEM", json.dumps(x, ensure_ascii=False)[:700])
+    i = t.find("goodsCode"); print("GOODSCODE", flat(t[max(0, i-200):i+800]) if i >= 0 else None)
+    i = t.find("i_code="); print("ICODE", flat(t[max(0, i-300):i+300]) if i >= 0 else None)
+def eslite():
+    u, t = get("https://athena.eslite.com/api/v2/search?q=" + q("PS5 主機") + "&size=40&start=0", {**UA, "Accept": "application/json"})
+    d = json.loads(t); h = d["hits"]
+    print("HITKEYS", list(h)[:10], "FOUND", h.get("found"))
+    hit = h.get("hit") or []
+    if hit:
+        print("H0KEYS", list(hit[0])); f = hit[0].get("fields", hit[0]); print("F0KEYS", list(f)[:80])
+        for x in hit[:6]:
+            f = x.get("fields", x)
+            print("ROW", {k: f.get(k) for k in ["name", "final_price", "mprice", "status", "stock", "url", "is_sold_out", "product_type", "pre_order", "sale_status"]})
+def costco():
+    u, t = get("https://www.costco.com.tw/rest/v2/taiwan/products/search?query=" + q("PS5") + "&fields=FULL&pageSize=50&lang=zh_TW&curr=TWD", {**UA, "Accept": "application/json"})
+    d = json.loads(t); ps = d.get("products", [])
+    print("N", len(ps), "P0KEYS", list(ps[0]) if ps else None)
+    for p in ps:
+        if "主機" in (p.get("name") or ""):
+            print("ROW", p.get("name"), p.get("code"), (p.get("price") or {}).get("value"), json.dumps(p.get("stock"), ensure_ascii=False), p.get("url"), p.get("purchasable"))
+def baha():
+    u, t = get("https://buy.gamer.com.tw/search.php?kw=" + q("PS5 主機"))
+    f = flat(t)
+    i = f.find("主機"); print("BLK", f[max(0, i-1500):i+1200])
+def etmall():
+    u, t = get("https://www.etmall.com.tw/Search?keyword=" + q("PS5 主機"))
+    f = flat(t)
+    for pat in [r'https?://[a-z.]*etmall\.com\.tw/[^"\' ]*[Aa]pi[^"\' ]{0,80}', r'"/[A-Za-z/]*Search[A-Za-z/]*"', r'[A-Za-z]*Search[A-Za-z]*Url[^,]{0,120}']:
+        print("PAT", pat, list(dict.fromkeys(re.findall(pat, f)))[:12])
+    for kw in ["\"Title\"", "ProductName", "\"Name\"", "FinalPrice", "SalePrice", "GoodsName", "PS5 Slim"]:
+        i = f.find(kw); print("KW", kw, f[max(0, i-200):i+400] if i >= 0 else None)
+def carrefour():
+    u, t = get("https://online.carrefour.com.tw/zh/search/?q=" + q("PS5 主機"))
+    f = flat(t)
+    for m in list(re.finditer(r"(PlayStation|PS5)[^<]{0,60}主機", f))[:2]:
+        print("BLK", f[max(0, m.start()-1500):m.start()+1500])
+def biggo():
+    u, t = get("https://biggo.com.tw/s/" + q("PS5 主機") + "/")
+    f = flat(t)
+    m = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', t, re.S)
+    print("NEXT", bool(m), len(m.group(1)) if m else 0)
+    for kw in ['"store"', '"shop"', '"price"', '"title"', '"nindex"', '"oid"', '"store_name"', '"shop_name"']:
+        i = (m.group(1) if m else f).find(kw); s = (m.group(1) if m else f)
+        print("KW", kw, s[max(0, i-300):i+500] if i >= 0 else None)
+def buy123():
+    u, t = get("https://www.buy123.com.tw/search?q=" + q("PS5"))
+    f = flat(t); i = f.find("主機"); print("BLK", f[max(0, i-800):i+800] if i >= 0 else f[:500])
+def alts():
+    for u in ["https://www.tk3c.com/search.aspx?query=" + q("PS5"), "https://www.tk3c.com/search.aspx?q=" + q("PS5"),
+              "https://www.tk3c.com/dic1.aspx?search=" + q("PS5"),
+              "https://www.elifemall.com.tw/search?q=" + q("PS5"), "https://www.elifemall.com.tw/search/result?keyword=" + q("PS5"),
+              "https://www.elifemall.com.tw/searchresult?keyword=" + q("PS5"),
+              "https://www.rakuten.com.tw/search/PS5/",
+              "https://www.senao.com.tw/search?q=" + q("PS5"),
+              "https://online.senao.com.tw/api/Search/Result?keyword=" + q("PS5")]:
+        try:
+            fu, t = get(u); f = flat(t)
+            n = len(re.findall(r"PS5", f)); title = re.search(r"<title>(.*?)</title>", f)
+            print("ALT", u, "->", fu, "LEN", len(t), "PS5", n, "TITLE", title.group(1)[:60] if title else "")
+            i = f.find("主機"); 
+            if n and i >= 0: print("  SNIP", re.sub(r"<[^>]+>", " ", f[max(0, i-300):i+300])[:400])
+        except Exception as e: print("ALT", u, "ERR", e)
+for n, fn in [("momo", momo), ("eslite", eslite), ("costco", costco), ("baha", baha), ("etmall", etmall), ("carrefour", carrefour), ("biggo", biggo), ("buy123", buy123), ("alts", alts)]:
+    sec(n, fn)
