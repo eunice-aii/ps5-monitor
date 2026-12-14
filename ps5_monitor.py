@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-PS5 光碟版主機 監控程式（PChome 24h、Yahoo購物中心、宏碁遊戲）
+PS5 光碟版/數位版主機 監控程式（PChome 24h、Yahoo購物中心、momo、宏碁遊戲）
 - 每隔 N 秒查一次，找到「光碟版主機、價格 <= 上限、目前可購買」就推播通知
 - 只用 Python 標準函式庫，不用裝任何套件
 - 通知管道：ntfy（手機 App 最簡單）、Telegram、Discord，填哪個就用哪個
@@ -23,7 +23,7 @@ from datetime import datetime
 
 # ====================== 設定區 ======================
 MAX_PRICE = int(os.environ.get("MAX_PRICE", "22000"))
-MIN_PRICE = 12000            # 低於這個價格一定是配件，不是主機            # 價格上限（含）
+MIN_PRICE = 12000            # 低於這個價格一定是配件，不是主機
 CHECK_INTERVAL = 60          # 幾秒查一次（建議 >= 60，別太頻繁）
 KEYWORDS = ["PS5 光碟版", "PS5 數位版", "PS5 Slim 主機", "PlayStation 5 主機"]
 INCLUDE_BUNDLES = True       # True = 主機+遊戲同捆組也算；False = 只要單機
@@ -42,10 +42,13 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 
 # 名稱一定要像「主機」
 MUST_ANY = ["主機", "CFI-2", "Slim"]
-# 排除：數位版、Pro、周邊配件、二手
-EXCLUDE = ["Pro", "PRO", "保護", "收納", "包", "貼",
-           "充電", "手把", "控制器 單", "支架", "直立架", "專用", "適用", "散熱", "硬碟", "SSD",
-           "二手", "福利品", "Portal", "VR2", "耳機", "外殼", "面板", "防塵"]
+# 排除：Pro、單賣的周邊配件、二手
+# （只放「出現就代表這件商品本身是配件」的字，避免把「主機 + 手把組」「同捆包」「1TB SSD」這種主機誤排掉）
+EXCLUDE = ["Pro", "PRO", "保護貼", "保護套", "保護殼", "收納", "包膜", "貼紙", "貼膜",
+           "充電座", "充電器", "控制器 單", "支架", "直立架", "適用", "散熱", "外接", "擴充",
+           "二手", "福利品", "Portal", "VR2", "外殼", "面板", "防塵"]
+# 連續幾輪抓不到某家（出錯或一筆都對不到）就推播提醒，恢復時再推播一次
+HEALTH_ALERT_ROUNDS = 30
 BUNDLE_HINT = ["+", "＋", "同捆", "組", "《", "{"]
 
 
@@ -149,7 +152,7 @@ def check_pchome():
                 "url": f"https://24h.pchome.com.tw/prod/{pid}",
             })
     log(f"PChome：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
-    return hits
+    return hits, len(seen)
 
 
 # ---------------- Yahoo購物中心 ----------------
@@ -180,12 +183,64 @@ def check_yahoo():
     hits = []
     for pid, h in seen.items():
         price = int(float(h.get("ec_price") or 0))
-        in_stock = h.get("ec_has_stock") == "1" and int(h.get("ec_stockcount") or 0) > 0
+        # 有些商品沒有 ec_stockcount 欄位：只要 ec_has_stock 是 1 就當有貨
+        count = h.get("ec_stockcount")
+        in_stock = h.get("ec_has_stock") == "1" and (count in (None, "") or int(count) > 0)
         if in_stock and MIN_PRICE <= price <= MAX_PRICE:
             hits.append({"store": "Yahoo", "id": pid, "name": h.get("ec_title", ""), "price": price,
                          "url": h.get("ec_item_url") or f"https://tw.buy.yahoo.com/gdsale/gdsale.asp?gdid={pid}"})
     log(f"Yahoo：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
-    return hits
+    return hits, len(seen)
+
+
+# ---------------- momo購物網 ----------------
+# ⚠ momo 的搜尋 API 欄位是依公開資料寫的，第一次請用 probe workflow 跑 --once 看紀錄確認
+def momo_search(keyword):
+    body = {"host": "momoshop", "flag": "searchEngine",
+            "data": {"searchValue": keyword, "curPage": "1", "maxPage": "1", "searchType": "1",
+                     "cateLevel": "-1", "cateCode": "-1", "priceS": "0", "priceE": "9999999"}}
+    req = urllib.request.Request("https://apisearch.momoshop.com.tw/momoSearchCloud/moec/textSearch",
+                                 data=json.dumps(body).encode(),
+                                 headers={**UA, "Content-Type": "application/json",
+                                          "Origin": "https://www.momoshop.com.tw",
+                                          "Referer": "https://www.momoshop.com.tw/"},
+                                 method="POST")
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.loads(r.read().decode("utf-8", errors="replace"))
+    goods = ((data.get("rtnSearchData") or {}).get("goodsInfoList")) or []
+    if not isinstance(goods, list):
+        raise ValueError("momo 回傳格式不符")
+    return goods
+
+
+def _momo_price(g):
+    raw = str(g.get("goodsPrice") or g.get("SALE_PRICE") or "")
+    nums = re.findall(r"\d[\d,]*", raw)
+    return int(nums[0].replace(",", "")) if nums else 0
+
+
+def check_momo():
+    seen = {}
+    for kw in KEYWORDS:
+        try:
+            for g in momo_search(kw):
+                code = str(g.get("goodsCode") or "")
+                name = html_unescape(str(g.get("goodsName") or ""))
+                if code and is_target(name):
+                    seen[code] = g
+        except Exception as e:
+            log(f"momo 搜尋「{kw}」失敗：{e}")
+        time.sleep(1)
+    hits = []
+    for code, g in seen.items():
+        price = _momo_price(g)
+        sold_out = str(g.get("goodsStock") or g.get("isSoldOut") or "").lower() in ("0", "y", "true", "soldout")
+        if not sold_out and MIN_PRICE <= price <= MAX_PRICE:
+            hits.append({"store": "momo", "id": code, "name": html_unescape(str(g.get("goodsName"))),
+                         "price": price,
+                         "url": f"https://www.momoshop.com.tw/goods/GoodsDetail.jsp?i_code={code}"})
+    log(f"momo：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
+    return hits, len(seen)
 
 
 # ---------------- 宏碁遊戲（PlayStation 台灣總代理）----------------
@@ -223,7 +278,7 @@ def check_acer():
             hits.append({"store": "宏碁遊戲", "id": pid, "name": p["name"], "price": p["price"], "url": p["url"]})
         time.sleep(1)
     log(f"宏碁遊戲：符合名稱 {len(seen)} 筆，可購買且 ≤ {MAX_PRICE} 共 {len(hits)} 筆")
-    return hits
+    return hits, len(seen)
 
 
 # ---------------- 通知 ----------------
@@ -271,13 +326,35 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
+CHECKERS = {"PChome": "check_pchome", "Yahoo": "check_yahoo", "momo": "check_momo", "宏碁遊戲": "check_acer"}
+health = {}   # 店名 -> 連續失敗輪數（只存在記憶體，每輪 Actions 重新計算）
+
+
+def track_health(store, ok):
+    """連續 HEALTH_ALERT_ROUNDS 輪抓不到就推播一次；恢復時再推播一次。"""
+    n = 0 if ok else health.get(store, 0) + 1
+    if not ok and n == HEALTH_ALERT_ROUNDS:
+        notify(f"⚠ PS5 監控：{store} 抓不到了",
+               f"已連續 {n} 輪讀不到 {store} 的 PS5 商品，可能網站改版或擋連線，這段時間它的補貨不會通知你。")
+    if ok and health.get(store, 0) >= HEALTH_ALERT_ROUNDS:
+        notify(f"PS5 監控：{store} 恢復了", f"{store} 又讀得到了，繼續監控中。")
+    health[store] = n
+
+
 def run_once(state):
     hits = []
-    for checker in (check_pchome, check_yahoo, check_acer):
+    ok_stores = set()
+    for store, fn in CHECKERS.items():
         try:
-            hits += checker()
+            h, seen_count = globals()[fn]()
+            hits += h
+            ok = seen_count > 0          # 一筆都對不到，多半是網站格式改了或被擋
         except Exception as e:
-            log(f"{checker.__name__} 錯誤：{e}")
+            log(f"{fn} 錯誤：{e}")
+            ok = False
+        track_health(store, ok)
+        if ok:
+            ok_stores.add(store)
     now_ids = set()
     for h in hits:
         key = f"{h['store']}:{h['id']}"
@@ -290,8 +367,9 @@ def run_once(state):
                    f"[{h['store']}] {tag}\n{h['name']}", h["url"])
         state[key] = h["price"]
     # 已售完/下架的移出，下次補貨才會再通知
+    # （這輪抓失敗的店不清，避免網站暫時連不上又回來時重複通知）
     for key in list(state):
-        if key not in now_ids:
+        if key not in now_ids and key.split(":", 1)[0] in ok_stores:
             state.pop(key)
     save_state(state)
 
@@ -306,7 +384,7 @@ def main():
     if "--duration" in sys.argv:
         duration = int(sys.argv[sys.argv.index("--duration") + 1])
     start = time.time()
-    log(f"開始監控：PS5 光碟版/數位版、≤ NT${MAX_PRICE:,}、每 {CHECK_INTERVAL} 秒")
+    log(f"開始監控：PS5 光碟版/數位版、≤ NT${MAX_PRICE:,}、每 {CHECK_INTERVAL} 秒（{'、'.join(CHECKERS)}）")
     while True:
         try:
             run_once(state)
