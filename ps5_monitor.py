@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 PS5 光碟版/數位版主機 監控程式
-（PChome 24h、Yahoo購物中心、momo、誠品線上、東森購物、家樂福、Costco、巴哈商城、宏碁遊戲）
+（PChome 24h、Yahoo購物中心、誠品線上、東森購物、家樂福、Costco、巴哈商城、宏碁遊戲）
 - 每隔 N 秒查一次，找到「光碟版主機、價格 <= 上限、目前可購買」就推播通知
 - 只用 Python 標準函式庫，不用裝任何套件
 - 通知管道：ntfy（手機 App 最簡單）、Telegram、Discord，填哪個就用哪個
@@ -41,8 +41,6 @@ STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ps5_state
 
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/130.0 Safari/537.36"}
-MOBILE_UA = {"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 "
-                           "(KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"}
 # 新加的通路用比較少的關鍵字，減少每輪的連線數
 STORE_KEYWORDS = ["PS5 主機", "PlayStation 5 主機"]
 
@@ -248,36 +246,6 @@ def _run_store(store, search_fn, log_name=None):
     return hits, total
 
 
-# ---------------- momo購物網 ----------------
-# momo 的搜尋 API 會擋 GitHub 的連線，改讀手機版搜尋頁裡的商品資料（schema.org）
-def momo_search(keyword):
-    _, page = _fetch("https://m.momoshop.com.tw/search.momo?searchKeyword=" + urllib.parse.quote(keyword),
-                     headers=MOBILE_UA)
-    items = []
-    for m in re.finditer(r'<script[^>]*application/ld\+json[^>]*>(.*?)</script>', page, re.S):
-        try:
-            d = json.loads(m.group(1))
-        except Exception:
-            continue
-        for block in (d if isinstance(d, list) else d.get("@graph", [d])):
-            if not (isinstance(block, dict) and block.get("@type") == "ItemList"):
-                continue
-            for x in block.get("itemListElement") or []:
-                code = re.search(r"i_code=(\d+)", str(x.get("url") or ""))
-                offer = x.get("offers") or {}
-                if not code:
-                    continue
-                items.append({"id": code.group(1), "name": html_unescape(str(x.get("name") or "")),
-                              "price": _num(offer.get("price")),
-                              "ok": str(offer.get("availability", "")).endswith("InStock"),
-                              "url": f"https://www.momoshop.com.tw/goods/GoodsDetail.jsp?i_code={code.group(1)}"})
-    return len(items), items
-
-
-def check_momo():
-    return _run_store("momo", momo_search)
-
-
 # ---------------- 誠品線上 ----------------
 def eslite_search(keyword):
     _, t = _fetch("https://athena.eslite.com/api/v2/search?q=" + urllib.parse.quote(keyword) + "&size=40&start=0",
@@ -449,7 +417,7 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-CHECKERS = {"PChome": "check_pchome", "Yahoo": "check_yahoo", "momo": "check_momo", "誠品": "check_eslite",
+CHECKERS = {"PChome": "check_pchome", "Yahoo": "check_yahoo", "誠品": "check_eslite",
             "東森": "check_etmall", "家樂福": "check_carrefour", "Costco": "check_costco",
             "巴哈商城": "check_baha", "宏碁遊戲": "check_acer"}
 health = {}   # 店名 -> 連續失敗輪數（只存在記憶體，每輪 Actions 重新計算）
