@@ -437,8 +437,9 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
+# 家樂福（萬家福）網頁沒貨也標有貨，分不出真假，依需求不查（2026-12-16）；check_carrefour 留著備用
 CHECKERS = {"PChome": "check_pchome", "Yahoo": "check_yahoo", "誠品": "check_eslite",
-            "東森": "check_etmall", "家樂福": "check_carrefour", "Costco": "check_costco",
+            "東森": "check_etmall", "Costco": "check_costco",
             "巴哈商城": "check_baha", "宏碁遊戲": "check_acer"}
 health = {}   # 店名 -> 連續失敗輪數（只存在記憶體，每輪 Actions 重新計算）
 
