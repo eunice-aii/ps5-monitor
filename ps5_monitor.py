@@ -27,6 +27,10 @@ from datetime import datetime
 MAX_PRICE = int(os.environ.get("MAX_PRICE", "22000"))
 MIN_PRICE = 12000            # 低於這個價格一定是配件，不是主機
 CHECK_INTERVAL = 60          # 幾秒查一次（建議 >= 60，別太頻繁）
+# 商品從搜尋結果消失多久，再出現才算「補貨」重新通知（避免搜尋結果忽有忽無一直重複推播）
+FORGET_AFTER = 15 * 60
+# 家樂福（萬家福）網頁對所有人都顯示「有貨」，實際依出貨店庫存，看不出真假，所以同一筆要消失一整天才會再通知
+FORGET_AFTER_STORE = {"家樂福": 24 * 3600}
 KEYWORDS = ["PS5 光碟版", "PS5 數位版", "PS5 Slim 主機", "PlayStation 5 主機"]
 INCLUDE_BUNDLES = True       # True = 主機+遊戲同捆組也算；False = 只要單機
 
@@ -288,6 +292,22 @@ def carrefour_search(keyword):
                        r'data-price="([^"]+)"[^>]*?data-name="([^"]*)"[^>]*?data-ifavailable="([^"]*)"', page)
     items = [{"id": pid, "name": html_unescape(name), "price": int(float(price or 0)), "ok": avail == "true",
               "url": origin + href} for href, pid, price, name, avail in tiles]
+    # 搜尋頁上的 data-ifavailable 一律是 true，真正的庫存要另外問網站（跟網頁上換成「貨到通知」按鈕用的是同一支）
+    cand = [it for it in items if is_target(it["name"]) and MIN_PRICE <= it["price"] <= MAX_PRICE]
+    if cand:
+        sid = re.search(r'name="order-store-id"\s+value="([^"]*)"', page)
+        try:
+            _, t = _fetch(origin + "/on/demandware.store/Sites-Uniprosperity-Site/default/Product-StockValidate?"
+                          + urllib.parse.urlencode({"pid": ",".join(it["id"] for it in cand),
+                                                    "sid": sid.group(1) if sid else ""}),
+                          headers={"X-Requested-With": "XMLHttpRequest", "Accept": "application/json"})
+            d = json.loads(t)["data"]
+            stock = dict(zip(d["id"].split(","), d["stockAvailable"]))
+        except Exception as e:
+            log(f"家樂福庫存查詢失敗：{e}")
+            stock = {}
+        for it in cand:
+            it["ok"] = bool(stock.get(it["id"], False))
     return len(tiles), items
 
 
@@ -448,21 +468,30 @@ def run_once(state):
         track_health(store, ok)
         if ok:
             ok_stores.add(store)
+    now = time.time()
     now_ids = set()
     for h in hits:
         key = f"{h['store']}:{h['id']}"
         now_ids.add(key)
         prev = state.get(key)
+        if isinstance(prev, (int, float)):          # 舊格式只有價格
+            prev = {"price": prev, "seen": now}
         # 新上架/補貨 → 通知；價格比上次通知時更低 → 再通知
-        if prev is None or h["price"] < prev:
-            tag = "補貨/新上架" if prev is None else f"降價（{prev}→{h['price']}）"
+        if prev is None or h["price"] < prev["price"]:
+            tag = "補貨/新上架" if prev is None else f"降價（{prev['price']}→{h['price']}）"
             notify(f"PS5 可購買！${h['price']:,}",
                    f"[{h['store']}] {tag}\n{h['name']}", h["url"])
-        state[key] = h["price"]
-    # 已售完/下架的移出，下次補貨才會再通知
+            prev = {"price": h["price"]}
+        state[key] = {"price": prev["price"], "seen": now}
+    # 已售完/下架一段時間的才移出，之後再出現才會再通知
     # （這輪抓失敗的店不清，避免網站暫時連不上又回來時重複通知）
     for key in list(state):
-        if key not in now_ids and key.split(":", 1)[0] in ok_stores:
+        store = key.split(":", 1)[0]
+        if key in now_ids or store not in ok_stores:
+            continue
+        v = state[key]
+        seen = v.get("seen", 0) if isinstance(v, dict) else 0
+        if now - seen >= FORGET_AFTER_STORE.get(store, FORGET_AFTER):
             state.pop(key)
     save_state(state)
 
